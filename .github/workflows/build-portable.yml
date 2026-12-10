@@ -32,6 +32,16 @@ jobs:
           lfs: false
           submodules: false
 
+      - name: Verify required source files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('Project.toml','Manifest.toml','julia.cmd','test.jl','LICENSE','.github/scripts/smoke-test.jl')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $name) -PathType Leaf)) {
+              throw "Missing required file: $name"
+            }
+          }
+
       - name: Download and verify official Julia
         shell: pwsh
         run: |
@@ -85,12 +95,114 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = $env:MSSDJ_STAGE
           $smoke = Join-Path $env:RUNNER_TEMP 'mssdj-smoke.jl'
-          $smokeLines = @(
-            'using Random, Statistics, LinearAlgebra',
-            'using Distributions, Plots, StatsBase, DataFrames, XLSX',
-            'using Roots, QuadGK, Optim, HypothesisTests',
-            'Random.seed!(42)',
-            't = 0:0.001:2',
-            'W = [0; cumsum(sqrt(0.001) * randn(2000))]',
-            '@assert length(W) == length(t)',
-            '@assert isapprox(cdf(Normal(), 2), 0.9772498680518208)',
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE '.github/scripts/smoke-test.jl') -Destination $smoke
+          Write-Host 'Running standalone Julia smoke test...'
+          & (Join-Path $stage 'julia.cmd') $smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke test failed' }
+
+      - name: Create uncompressed TAR
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = $env:MSSDJ_STAGE
+          $out = Join-Path $env:RUNNER_TEMP 'MSSDJ-release'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $tar = Join-Path $env:RUNNER_TEMP 'MSSDJ-Portable.tar'
+          $tarExe = Join-Path $env:SystemRoot 'System32/tar.exe'
+          & $tarExe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot start Windows tar' }
+          $exclude = @('logs','clones','config','dev','environments') | ForEach-Object { "--exclude=.julia-depot/$_" }
+          Write-Host "Creating uncompressed TAR: $tar"
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          & $tarExe -cf $tar @exclude -C $stage .julia-runtime .julia-depot julia.cmd Project.toml Manifest.toml test.jl LICENSE
+          if ($LASTEXITCODE -ne 0) { throw 'TAR creation failed' }
+          $timer.Stop()
+          Write-Host "TAR: $($timer.Elapsed.TotalSeconds) seconds; $([math]::Round((Get-Item $tar).Length / 1MB, 2)) MiB"
+          "MSSDJ_TAR=$tar" >> $env:GITHUB_ENV
+          "MSSDJ_OUT=$out" >> $env:GITHUB_ENV
+
+      - name: Compress TAR using standalone Zstandard
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zstd = (Get-Command zstd.exe -CommandType Application -ErrorAction Stop).Source
+          & $zstd --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot start Zstandard' }
+          $archive = Join-Path $env:MSSDJ_OUT 'MSSDJ-Portable.tar.zst'
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          & $zstd -3 -T4 -f $env:MSSDJ_TAR -o $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Zstandard compression failed' }
+          $timer.Stop()
+          Write-Host "Zstandard: $($timer.Elapsed.TotalSeconds) seconds; $([math]::Round((Get-Item $archive).Length / 1MB, 2)) MiB"
+          if ((Get-Item $archive).Length -ge 2GB) { throw 'Archive exceeds GitHub Release asset limit' }
+          Remove-Item -LiteralPath $env:MSSDJ_TAR -Force
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $env:MSSDJ_OUT 'MSSDJ-Portable.tar.zst.sha256'), "$hash  MSSDJ-Portable.tar.zst`n", [Text.Encoding]::ASCII)
+          Write-Host "SHA256: $hash"
+
+      - name: Test relocated archive in Pkg offline mode
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Rename the original build so its previous absolute paths no longer exist.
+          Write-Host 'Moving original build out of its original location...'
+          Rename-Item -LiteralPath $env:MSSDJ_STAGE -NewName 'MSSDJ-original-build'
+          $target = Join-Path $env:RUNNER_TEMP 'MSSDJ-relocated'
+          New-Item -ItemType Directory -Path $target -Force | Out-Null
+          $archive = Join-Path $env:MSSDJ_OUT 'MSSDJ-Portable.tar.zst'
+          $tar = Join-Path $env:RUNNER_TEMP 'MSSDJ-relocated.tar'
+          $zstd = (Get-Command zstd.exe -CommandType Application -ErrorAction Stop).Source
+          $tarExe = Join-Path $env:SystemRoot 'System32/tar.exe'
+          Write-Host 'Decompressing Zstandard archive...'
+          & $zstd -d -f $archive -o $tar
+          if ($LASTEXITCODE -ne 0) { throw 'Zstandard decompression failed' }
+          Write-Host 'Extracting TAR to new location...'
+          & $tarExe -xf $tar -C $target
+          if ($LASTEXITCODE -ne 0) { throw 'TAR extraction failed' }
+          Remove-Item -LiteralPath $tar -Force
+          $env:JULIA_PKG_OFFLINE = 'true'
+          $time = Measure-Command {
+            & (Join-Path $target 'julia.cmd') (Join-Path $env:RUNNER_TEMP 'mssdj-smoke.jl') | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Relocated smoke test failed' }
+          }
+          Write-Host "Relocated smoke test: $($time.TotalSeconds) seconds"
+
+      - name: Upload tested archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mssdj-portable
+          path: ${{ env.MSSDJ_OUT }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - name: Download tested archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mssdj-portable
+          path: release
+
+      - name: Verify and create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Use a new tag such as v1.0.1'; exit 1; }
+          cd release
+          sha256sum -c MSSDJ-Portable.tar.zst.sha256
+          gh release create "$RELEASE_TAG" MSSDJ-Portable.tar.zst MSSDJ-Portable.tar.zst.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "MSSDJ $RELEASE_TAG - Portable Julia 1.13.5" \
+            --notes 'Windows x64 portable environment built on a GitHub-hosted runner. Locked packages, generic CPU cache, Excel and PNG smoke tests, relocated archive tested in Julia Pkg offline mode. Review third-party licensing before publishing.'
