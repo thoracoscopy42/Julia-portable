@@ -16,7 +16,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       JULIA_VERSION: '1.13.5'
       JULIA_CPU_TARGET: generic
