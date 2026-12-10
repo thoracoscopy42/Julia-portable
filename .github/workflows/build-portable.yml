@@ -85,12 +85,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = $env:MSSDJ_STAGE
           $smoke = Join-Path $env:RUNNER_TEMP 'mssdj-smoke.jl'
-          @'
-          using Random, Statistics, LinearAlgebra
-          using Distributions, Plots, StatsBase, DataFrames, XLSX
-          using Roots, QuadGK, Optim, HypothesisTests
-          Random.seed!(42)
-          t = 0:0.001:2
-          W = [0; cumsum(sqrt(0.001) * randn(2000))]
-          @assert length(W) == length(t)
-          @assert isapprox(cdf(Normal(), 2), 0.9772498680518208)
+          $smokeLines = @(
+            'using Random, Statistics, LinearAlgebra',
+            'using Distributions, Plots, StatsBase, DataFrames, XLSX',
+            'using Roots, QuadGK, Optim, HypothesisTests',
+            'Random.seed!(42)',
+            't = 0:0.001:2',
+            'W = [0; cumsum(sqrt(0.001) * randn(2000))]',
+            '@assert length(W) == length(t)',
+            '@assert isapprox(cdf(Normal(), 2), 0.9772498680518208)',
