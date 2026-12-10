@@ -1,5 +1,4 @@
 # Windows PowerShell 5.1+ / PowerShell 7; Windows x64.
-# No administrator rights, no global PATH changes.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -49,6 +48,7 @@ $launcher = Join-Path $root 'julia-basic.cmd'
 setlocal
 set "JULIA_DEPOT_PATH=%~dp0.julia-depot;"
 set "JULIA_LOAD_PATH=@;@stdlib"
+set "JULIA_CPU_TARGET=generic"
 "%~dp0.julia-runtime\$folder\bin\julia.exe" --startup-file=no "--project=%~dp0.julia-basic" %*
 exit /b %ERRORLEVEL%
 "@ | Set-Content -LiteralPath $launcher -Encoding ASCII
@@ -62,7 +62,7 @@ if !isempty(missing_packages)
     Pkg.add(missing_packages)
 end
 Pkg.instantiate()
-println("Basic environment ready. First imports may take longer.")
+println("Basic environment ready. Precompilation is deferred.")
 '@ | Set-Content -LiteralPath $install -Encoding ASCII
 
 $previous = $env:JULIA_PKG_PRECOMPILE_AUTO
